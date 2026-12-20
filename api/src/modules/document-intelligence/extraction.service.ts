@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import Anthropic from '@anthropic-ai/sdk';
 import type { OcrOutput } from './ocr-provider.interface';
+import { LlmGatewayService, LlmUnavailableError, parseJsonObject } from '../llm/llm-gateway.service';
 
 // ------------------------------------------------------------------ //
 // Output types
@@ -281,18 +281,8 @@ function clampConf(v: unknown): number {
 export class ExtractionService {
   private readonly logger = new Logger(ExtractionService.name);
 
-  private readonly openaiApiKey: string | null;
-  private readonly anthropicClient: Anthropic | null;
-
-  constructor(private readonly config: ConfigService) {
-    this.openaiApiKey = this.config.get<string>('OPENAI_API_KEY') ?? null;
-
-    const anthropicKey = this.config.get<string>('ANTHROPIC_API_KEY');
-    this.anthropicClient = anthropicKey ? new Anthropic({ apiKey: anthropicKey }) : null;
-
-    this.logger.log(
-      `ExtractionService initialized: OpenAI=${this.openaiApiKey ? 'yes' : 'no'}, Claude=${this.anthropicClient ? 'yes' : 'no'}`,
-    );
+  constructor(private readonly llm: LlmGatewayService) {
+    this.logger.log(`ExtractionService initialized: providers=${this.llm.providers.join(' → ') || 'none'}`);
   }
 
   async extract(
@@ -325,19 +315,13 @@ export class ExtractionService {
       );
     }
 
-    const client = anthropicClientOverride ?? this.anthropicClient;
+    if (!anthropicClientOverride && !this.llm.isConfigured) {
+      this.logger.warn('ExtractionService: no AI provider available for structured extraction');
+      return null;
+    }
 
     try {
-      let result: ExtractionResult | null = null;
-
-      if (this.openaiApiKey) {
-        result = await this.extractWithOpenAi(text, documentName, ocrOutput.keyValuePairs, dateCandidates);
-      } else if (client) {
-        result = await this.extractWithClaude(text, documentName, ocrOutput.keyValuePairs, dateCandidates, client);
-      } else {
-        this.logger.warn('ExtractionService: no AI client available for structured extraction');
-        return null;
-      }
+      let result = await this.extractWithModel(text, documentName, ocrOutput.keyValuePairs, dateCandidates, anthropicClientOverride);
 
       if (!result) return null;
 
@@ -363,100 +347,54 @@ export class ExtractionService {
   }
 
   // ---------------------------------------------------------------- //
-  // OpenAI GPT-4o Structured Outputs
+  // Structured extraction through the AI gateway
   // ---------------------------------------------------------------- //
-  private async extractWithOpenAi(
+  /**
+   * One call through the gateway: Claude first, then whichever fallback
+   * provider is configured when Claude fails. A BYOK workspace's own client
+   * is used alone. The instructions and JSON template are the same for every
+   * document, so they sit in a cached system block; only the text is new.
+   */
+  private async extractWithModel(
     text: string,
     documentName: string,
     keyValuePairs: Record<string, string> | undefined,
     dateCandidates: DateCandidate[],
-  ): Promise<ExtractionResult | null> {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const OpenAI = require('openai');
-      const client = new OpenAI.OpenAI({ apiKey: this.openaiApiKey });
-
-      const userContent = buildUserContent(documentName, text, keyValuePairs, dateCandidates);
-
-      const response = await client.chat.completions.create({
-        model: 'gpt-4o-2024-08-06',
-        messages: [
-          { role: 'system', content: buildSystemPrompt() },
-          { role: 'user', content: userContent },
-        ],
-        response_format: {
-          type: 'json_schema',
-          json_schema: {
-            name: 'document_extraction',
-            strict: true,
-            schema: getOpenAiSchema(),
-          },
-        },
-        max_tokens: 2048,
-        temperature: 0,
-      });
-
-      const raw = response.choices[0]?.message?.content;
-      if (!raw) return null;
-
-      this.logger.log(`[Extraction] GPT-4o extraction successful for "${documentName}"`);
-      return parseExtractionJson(JSON.parse(raw));
-    } catch (err) {
-      this.logger.warn(
-        `[Extraction] GPT-4o failed for "${documentName}": ${(err as Error).message}. Falling back to Claude.`,
-      );
-      if (this.anthropicClient) {
-        return this.extractWithClaude(text, documentName, keyValuePairs, dateCandidates, this.anthropicClient);
-      }
-      return null;
-    }
-  }
-
-  // ---------------------------------------------------------------- //
-  // Claude Sonnet JSON mode
-  // ---------------------------------------------------------------- //
-  private async extractWithClaude(
-    text: string,
-    documentName: string,
-    keyValuePairs: Record<string, string> | undefined,
-    dateCandidates: DateCandidate[],
-    client: Anthropic,
+    byokClient?: Anthropic,
   ): Promise<ExtractionResult | null> {
     const userContent = buildUserContent(documentName, text, keyValuePairs, dateCandidates);
 
-    // The instructions and JSON template are the same for every document,
-    // so they sit in a cached system block; only the document text is new.
-    const message = await client.messages.create({
-      model: 'claude-sonnet-5',
-      max_tokens: 2048,
-      system: [
-        { type: 'text', text: `${buildSystemPrompt()}\n\n${buildJsonTemplate()}`, cache_control: { type: 'ephemeral' } },
-      ],
-      messages: [{ role: 'user', content: `${userContent}\n\nReply with the JSON object only.` }],
-    });
-    this.logger.log(`[Extraction] Claude usage for "${documentName}": in=${message.usage.input_tokens} out=${message.usage.output_tokens} cacheWrite=${message.usage.cache_creation_input_tokens ?? 0} cacheRead=${message.usage.cache_read_input_tokens ?? 0}`);
+    let reply;
+    try {
+      reply = await this.llm.complete({
+        model: 'claude-sonnet-5',
+        maxTokens: 2048,
+        system: [{ text: `${buildSystemPrompt()}\n\n${buildJsonTemplate()}`, cache: true }],
+        user: `${userContent}\n\nReply with the JSON object only.`,
+        json: true,
+        client: byokClient,
+        purpose: 'extraction',
+      });
+    } catch (err) {
+      if (err instanceof LlmUnavailableError) {
+        this.logger.error(`[Extraction] every AI provider failed for "${documentName}": ${err.message}`);
+        return null;
+      }
+      throw err;
+    }
+    this.logger.log(`[Extraction] ${reply.provider} ${reply.model} usage for "${documentName}": in=${reply.usage.input} out=${reply.usage.output} cacheWrite=${reply.usage.cacheWrite} cacheRead=${reply.usage.cacheRead}${reply.rescued ? ' (fallback provider)' : ''}`);
 
-    const content = message.content[0];
-    if (content.type !== 'text') return null;
-
-    const raw = content.text.trim();
     let parsed: Record<string, unknown>;
     try {
-      if (raw.startsWith('{')) {
-        parsed = JSON.parse(raw);
-      } else {
-        const jsonMatch = raw.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) throw new Error('No JSON object found in response');
-        parsed = JSON.parse(jsonMatch[0]);
-      }
+      parsed = parseJsonObject(reply.text) as Record<string, unknown>;
     } catch (err) {
       this.logger.warn(
-        `[Extraction] Claude JSON parse failed for "${documentName}": ${(err as Error).message}`,
+        `[Extraction] ${reply.provider} JSON parse failed for "${documentName}": ${(err as Error).message}`,
       );
       return null;
     }
 
-    this.logger.log(`[Extraction] Claude Sonnet successful for "${documentName}"`);
+    this.logger.log(`[Extraction] ${reply.provider} successful for "${documentName}"`);
     return parseExtractionJson(parsed);
   }
 }
@@ -628,65 +566,6 @@ function buildJsonTemplate(): string {
     "suggestedFolder": 0.88
   }
 }`;
-}
-
-// ------------------------------------------------------------------ //
-// OpenAI strict JSON schema
-// ------------------------------------------------------------------ //
-function getOpenAiSchema() {
-  // OpenAI strict mode requires anyOf for nullable fields, NOT { type: [x, 'null'] }
-  const nullable = (t: string) => ({ anyOf: [{ type: t }, { type: 'null' }] });
-  return {
-    type: 'object',
-    properties: {
-      documentType: { type: 'string' },
-      title: nullable('string'),
-      issuer: nullable('string'),
-      counterparty: nullable('string'),
-      contractNumber: nullable('string'),
-      policyNumber: nullable('string'),
-      certificateNumber: nullable('string'),
-      referenceNumber: nullable('string'),
-      issueDate: nullable('string'),
-      effectiveDate: nullable('string'),
-      expiryDate: nullable('string'),
-      renewalDueDate: nullable('string'),
-      summary: nullable('string'),
-      keyPoints: { type: 'array', items: { type: 'string' } },
-      suggestedTags: { type: 'array', items: { type: 'string' } },
-      suggestedFolder: nullable('string'),
-      riskFlags: { type: 'array', items: { type: 'string' } },
-      overallConfidence: { type: 'number' },
-      dateConfidence: { type: 'number' },
-      confidenceByField: {
-        type: 'object',
-        properties: {
-          documentType: { type: 'number' }, title: { type: 'number' },
-          issuer: { type: 'number' }, counterparty: { type: 'number' },
-          contractNumber: { type: 'number' }, policyNumber: { type: 'number' },
-          certificateNumber: { type: 'number' }, referenceNumber: { type: 'number' },
-          issueDate: { type: 'number' }, effectiveDate: { type: 'number' },
-          expiryDate: { type: 'number' }, renewalDueDate: { type: 'number' },
-          suggestedTags: { type: 'number' }, suggestedFolder: { type: 'number' },
-        },
-        required: [
-          'documentType','title','issuer','counterparty',
-          'contractNumber','policyNumber','certificateNumber','referenceNumber',
-          'issueDate','effectiveDate','expiryDate','renewalDueDate',
-          'suggestedTags','suggestedFolder',
-        ],
-        additionalProperties: false,
-      },
-    },
-    required: [
-      'documentType','title','issuer','counterparty',
-      'contractNumber','policyNumber','certificateNumber','referenceNumber',
-      'issueDate','effectiveDate','expiryDate','renewalDueDate',
-      'summary','keyPoints','suggestedTags','suggestedFolder',
-      'riskFlags','overallConfidence','dateConfidence','confidenceByField',
-    ],
-    additionalProperties: false,
-  };
 }
 
 // ------------------------------------------------------------------ //

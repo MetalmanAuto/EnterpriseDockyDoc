@@ -1,8 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import Anthropic from '@anthropic-ai/sdk';
-import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import { z } from 'zod';
+import { LlmGatewayService } from '../llm/llm-gateway.service';
 
 /** A document as the resolver sees it: enough to tell "passport" from "visa". */
 export interface Candidate {
@@ -57,47 +55,41 @@ null when nothing fits at all. Never invent an id.`;
 
 /**
  * Turns "provide me my passport and UK visa" into the documents meant.
- * Uses Claude when an API key is configured, and a plain word-overlap score
- * otherwise, so the feature works on a fresh install too.
+ * Uses the AI gateway (Claude first, then the fallback providers) when a key
+ * is configured, and a plain word-overlap score otherwise, so the feature
+ * works on a fresh install too.
  */
 @Injectable()
 export class ResolverService {
   private readonly logger = new Logger(ResolverService.name);
-  private readonly client: Anthropic | null;
 
-  constructor(config: ConfigService) {
-    const apiKey = config.get<string>('ANTHROPIC_API_KEY');
-    this.client = apiKey ? new Anthropic({ apiKey }) : null;
-  }
+  constructor(private readonly llm: LlmGatewayService) {}
 
   async resolve(query: string, candidates: Candidate[]): Promise<Resolution> {
     if (candidates.length === 0) {
-      return { asks: splitAsks(query).map((ask) => ({ ask, bestId: null, confidence: 0, alternativeIds: [] })), mode: this.client ? 'ai' : 'lexical' };
+      return { asks: splitAsks(query).map((ask) => ({ ask, bestId: null, confidence: 0, alternativeIds: [] })), mode: this.llm.isConfigured ? 'ai' : 'lexical' };
     }
-    if (!this.client) return { asks: lexical(query, candidates), mode: 'lexical' };
+    if (!this.llm.isConfigured) return { asks: lexical(query, candidates), mode: 'lexical' };
 
     try {
-      const response = await this.client.messages.parse({
+      const response = await this.llm.complete({
         model: 'claude-sonnet-5',
-        max_tokens: 4096,
+        maxTokens: 4096,
         // Ranking a few dozen names is not deep reasoning; low effort keeps it quick.
-        output_config: { effort: 'low', format: zodOutputFormat(Resolved) },
+        effort: 'low',
+        schema: Resolved,
         system: SYSTEM,
-        messages: [
-          {
-            role: 'user',
-            content: `Request: ${JSON.stringify(query)}\n\nCandidates:\n${candidates.map(describe).join('\n')}`,
-          },
-        ],
+        user: `Request: ${JSON.stringify(query)}\n\nCandidates:\n${candidates.map(describe).join('\n')}`,
+        purpose: 'resolver',
       });
 
-      if (response.stop_reason === 'refusal' || !response.parsed_output) {
-        this.logger.warn(`Resolver got no structured answer (stop_reason=${response.stop_reason}); using lexical match`);
+      if (response.refused || !response.parsed) {
+        this.logger.warn('Resolver got no structured answer; using lexical match');
         return { asks: lexical(query, candidates), mode: 'lexical' };
       }
 
       const known = new Set(candidates.map((c) => c.id));
-      const asks = response.parsed_output.asks.map((a) => ({
+      const asks = response.parsed.asks.map((a) => ({
         ask: a.ask,
         bestId: a.bestId && known.has(a.bestId) ? a.bestId : null,
         confidence: a.bestId && known.has(a.bestId) ? a.confidence : 0,

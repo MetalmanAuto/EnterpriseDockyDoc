@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useUser } from '@/context/UserContext';
 import PromoCodesPanel from '@/components/admin/PromoCodesPanel';
+import AiProvidersPanel from '@/components/admin/AiProvidersPanel';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/components/ui/Toast';
 import {
@@ -92,6 +93,7 @@ export default function AdminPage() {
       {data && (
         <>
           <KpiRow data={data} />
+          <AiProvidersPanel />
           <SignupsChart days={data.signupsByDay} />
           {data.signupsBySource.length > 0 && (
             <p className="mt-3 text-xs text-ink-3">
