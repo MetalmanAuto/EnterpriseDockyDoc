@@ -1,7 +1,7 @@
 import { Injectable, Inject, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Anthropic from '@anthropic-ai/sdk';
-import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
+import { LlmGatewayService, LlmUnavailableError, totalTokens } from '../llm/llm-gateway.service';
 import { z } from 'zod';
 import { fullCard, plainAnswer, rank, shortLine, toCard } from './assistant-context';
 import { STORAGE_SERVICE } from '../storage/storage.module';
@@ -204,15 +204,6 @@ const AssistantReply = z.object({
   relevantDocumentIds: z.array(z.string()).describe('ids of the documents the answer is based on, most relevant first, up to 5; empty if none'),
 });
 
-/** All billable tokens on a call, cached reads and writes included. */
-function usageTokens(u: { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number | null; cache_read_input_tokens?: number | null }): number {
-  return u.input_tokens + u.output_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
-}
-
-function describeUsage(u: { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number | null; cache_read_input_tokens?: number | null }): string {
-  return `in=${u.input_tokens} out=${u.output_tokens} cacheWrite=${u.cache_creation_input_tokens ?? 0} cacheRead=${u.cache_read_input_tokens ?? 0}`;
-}
-
 const ASSISTANT_SYSTEM = `You are the assistant inside DockyDoc, an app where people store documents such as passports, visas, insurance policies, contracts, licences and certificates and track when they expire.
 
 You are given what the app knows about every document in the person's workspace, then their question. Answer from that material only.
@@ -229,11 +220,10 @@ How to answer:
 @Injectable()
 export class AiService {
   private readonly logger = new Logger(AiService.name);
-  private readonly client: Anthropic | null;
-  private readonly openaiApiKey: string | null;
 
   constructor(
     private readonly config: ConfigService,
+    private readonly llm: LlmGatewayService,
     private readonly prisma: PrismaService,
     private readonly encryption: EncryptionService,
     private readonly ocrService: OcrService,
@@ -242,21 +232,14 @@ export class AiService {
     private readonly reminderPlanner: ReminderPlannerService,
     private readonly billing: BillingService,
   ) {
-    const apiKey = this.config.get<string>('ANTHROPIC_API_KEY');
-    this.client = apiKey ? new Anthropic({ apiKey }) : null;
-
-    this.openaiApiKey = this.config.get<string>('OPENAI_API_KEY') ?? null;
-
-    if (!this.client && !this.openaiApiKey) {
-      this.logger.warn('Neither ANTHROPIC_API_KEY nor OPENAI_API_KEY is set — AI features disabled');
-    } else if (!this.client) {
-      this.logger.log('ANTHROPIC_API_KEY not set — using OpenAI GPT-4o for extraction');
+    if (!this.llm.isConfigured) {
+      this.logger.warn('No AI provider key is set — AI features disabled');
     }
   }
 
+  /** True when at least one AI provider has a key; the gateway picks and falls back between them. */
   get isEnabled(): boolean {
-    // Enabled when either Anthropic or OpenAI is configured
-    return this.client !== null || !!this.openaiApiKey;
+    return this.llm.isConfigured;
   }
 
   // ---------------------------------------------------------------- //
@@ -278,6 +261,11 @@ export class AiService {
   // Workspace-aware client routing
   // ---------------------------------------------------------------- //
 
+  /**
+   * Platform workspaces get `client: null`, meaning "use the gateway", which
+   * tries Anthropic first and falls back to the other configured providers.
+   * BYOK workspaces get a client on their own Anthropic key, used alone.
+   */
   private async getClientForWorkspace(workspaceId: string): Promise<{
     client: Anthropic | null;
     isplatform: boolean;
@@ -300,13 +288,11 @@ export class AiService {
     if (isPlatform) {
       // Allowances are checked where the work happens (chargeAiActions), in
       // actions rather than tokens, so a person sees "3 of 50 used" not a token count.
-      // Allow pipeline to proceed when OpenAI is configured even without Anthropic key.
-      // ExtractionService will use GPT-4o in that case; client override stays null.
-      if (!this.client && !this.openaiApiKey) {
-        this.logger.warn(`[extractDocument] No AI client available for workspace ${workspaceId} — both ANTHROPIC_API_KEY and OPENAI_API_KEY are missing`);
+      if (!this.llm.isConfigured) {
+        this.logger.warn(`[extractDocument] No AI provider configured for workspace ${workspaceId}`);
         return null;
       }
-      return { client: this.client, isplatform: true, workspaceId };
+      return { client: null, isplatform: true, workspaceId };
     } else {
       if (!workspace.aiApiKeyEncrypted) {
         throw new Error('BYOK is selected but no API key has been configured. Please add your API key in Workspace Settings → AI Configuration.');
@@ -459,7 +445,7 @@ export class AiService {
       const extracted = await this.extractionService.extract(
         ocrOutput,
         doc.name,
-        routing.client ?? undefined, // Pass workspace-specific Anthropic client for BYOK; null → let ExtractionService use OpenAI
+        routing.client ?? undefined, // BYOK workspaces use their own Anthropic client; platform ones go through the gateway
       );
 
       if (!extracted) {
@@ -943,40 +929,27 @@ Respond with ONLY this JSON object:
 No markdown. No code blocks. JSON only.`;
 
     let rawText: string;
-
-    if (routing.client) {
-      // Anthropic Claude
-      const message = await routing.client.messages.create({
+    try {
+      const reply = await this.llm.complete({
         model: 'claude-sonnet-5',
-        max_tokens: 1024,
-        messages: [{ role: 'user', content: prompt }],
+        maxTokens: 1024,
+        user: prompt,
+        json: true,
+        client: routing.client ?? undefined,
+        purpose: 'insights',
       });
-
       if (routing.isplatform) {
-        await this.trackUsage(workspaceId, usageTokens(message.usage));
+        await this.trackUsage(workspaceId, totalTokens(reply.usage));
       }
-
-      const content = message.content[0];
-      if (content.type !== 'text') throw new Error('Unexpected AI response type');
-      rawText = content.text.trim();
-    } else if (this.openaiApiKey) {
-      // OpenAI GPT-4o fallback (when only OPENAI_API_KEY is set)
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const OpenAI = require('openai');
-      const openai = new OpenAI.OpenAI({ apiKey: this.openaiApiKey });
-      const response = await openai.chat.completions.create({
-        model: 'gpt-4o',
-        messages: [{ role: 'user', content: prompt }],
-        max_tokens: 1024,
-        temperature: 0,
-        response_format: { type: 'json_object' },
-      });
-      rawText = response.choices[0]?.message?.content?.trim() ?? '';
-    } else {
-      return {
-        summary: 'AI insights unavailable — no AI provider configured.',
-        insights: [], recommendations: [], urgentItems: [],
-      };
+      rawText = reply.text;
+    } catch (err) {
+      if (err instanceof LlmUnavailableError) {
+        return {
+          summary: 'AI insights unavailable — no AI provider answered.',
+          insights: [], recommendations: [], urgentItems: [],
+        };
+      }
+      throw err;
     }
 
     try {
@@ -1015,9 +988,9 @@ No markdown. No code blocks. JSON only.`;
     documentType: string;
     confidence: number;
   }> {
-    if (!this.client) {
+    if (!this.llm.isConfigured) {
       return {
-        summary: 'AI analysis unavailable — ANTHROPIC_API_KEY not configured.',
+        summary: 'AI analysis unavailable — no AI provider configured.',
         keyPoints: [], suggestedTags: [], documentType: 'unknown', confidence: 0,
       };
     }
@@ -1044,22 +1017,15 @@ Respond with this exact JSON structure:
   "confidence": 0.85
 }`;
 
-    const message = await this.client.messages.create({
-      model: 'claude-haiku-4-5-20251001',
-      max_tokens: 512,
-      messages: [{ role: 'user', content: prompt }],
-    });
-
-    const content = message.content[0];
-    if (content.type !== 'text') throw new Error('Unexpected AI response type');
+    const reply = await this.llm.complete({ model: 'claude-haiku-4-5-20251001', maxTokens: 512, user: prompt, json: true, purpose: 'analyze' });
 
     try {
-      const jsonMatch = content.text.match(/\{[\s\S]*\}/);
+      const jsonMatch = reply.text.match(/\{[\s\S]*\}/);
       if (!jsonMatch) throw new Error('No JSON in response');
       return JSON.parse(jsonMatch[0]);
     } catch {
       return {
-        summary: content.text.slice(0, 200),
+        summary: reply.text.slice(0, 200),
         keyPoints: [], suggestedTags: [], documentType: 'unknown', confidence: 0.3,
       };
     }
@@ -1099,8 +1065,8 @@ Respond with this exact JSON structure:
       // Usage limit or a broken BYOK key: say so in the answer instead of a 500.
       return { answer: err instanceof Error ? err.message : String(err), relevantDocuments: [] };
     }
-    const client = routed?.client ?? null;
-    if (!client) {
+    const byok = routed?.client ?? null;
+    if (!routed || (!byok && !this.llm.isConfigured)) {
       const plain = plainAnswer(question, cards, todayIso);
       return { answer: plain.answer, relevantDocuments: pick(plain.relevantIds) };
     }
@@ -1138,25 +1104,28 @@ Respond with this exact JSON structure:
     ].filter(Boolean).join('\n\n');
 
     try {
-      const message = await client.messages.parse({
+      const reply = await this.llm.complete({
         model: assistantModel,
-        max_tokens: 2048,
-        output_config: { effort: 'medium', format: zodOutputFormat(AssistantReply) },
+        maxTokens: 2048,
+        effort: 'medium',
+        schema: AssistantReply,
         system: [
-          { type: 'text', text: ASSISTANT_SYSTEM },
-          { type: 'text', text: catalogue, cache_control: { type: 'ephemeral' } },
+          { text: ASSISTANT_SYSTEM },
+          { text: catalogue, cache: true },
         ],
-        messages: [{ role: 'user', content: `${context}\n\n## Question\n${question}` }],
+        user: `${context}\n\n## Question\n${question}`,
+        client: byok ?? undefined,
+        purpose: 'assistant',
       });
-      await this.trackUsage(workspaceId, usageTokens(message.usage));
-      this.logger.log(`Assistant usage: ${describeUsage(message.usage)}`);
+      await this.trackUsage(workspaceId, totalTokens(reply.usage));
+      this.logger.log(`Assistant usage: ${reply.provider} ${reply.model} in=${reply.usage.input} out=${reply.usage.output} cacheWrite=${reply.usage.cacheWrite} cacheRead=${reply.usage.cacheRead}`);
 
-      if (message.stop_reason === 'refusal' || !message.parsed_output) {
-        this.logger.warn(`Assistant gave no structured answer (stop_reason=${message.stop_reason})`);
+      if (reply.refused || !reply.parsed) {
+        this.logger.warn('Assistant gave no structured answer');
         const plain = plainAnswer(question, cards, todayIso);
         return { answer: plain.answer, relevantDocuments: pick(plain.relevantIds) };
       }
-      return { answer: message.parsed_output.answer.trim(), relevantDocuments: pick(message.parsed_output.relevantDocumentIds) };
+      return { answer: reply.parsed.answer.trim(), relevantDocuments: pick(reply.parsed.relevantDocumentIds) };
     } catch (err) {
       this.logger.error(`Assistant call failed: ${err instanceof Error ? err.message : String(err)}`);
       const plain = plainAnswer(question, cards, todayIso);
@@ -1171,10 +1140,10 @@ Respond with this exact JSON structure:
     type: string,
     data: Record<string, unknown>,
   ): Promise<{ title: string; summary: string; insights: string[]; recommendations: string[] }> {
-    if (!this.client) {
+    if (!this.llm.isConfigured) {
       return {
         title: `${type} Report`,
-        summary: 'AI report generation unavailable — ANTHROPIC_API_KEY not configured.',
+        summary: 'AI report generation unavailable — no AI provider configured.',
         insights: [],
         recommendations: [],
       };
@@ -1193,23 +1162,17 @@ Respond with JSON:
   "recommendations": ["recommendation 1", "recommendation 2"]
 }`;
 
-    const message = await this.client.messages.create({
-      model: 'claude-haiku-4-5-20251001',
-      max_tokens: 512,
-      messages: [{ role: 'user', content: prompt }],
-    });
-
-    const content = message.content[0];
-    if (content.type !== 'text') throw new Error('Unexpected AI response');
+    const reply = await this.llm.complete({ model: 'claude-haiku-4-5-20251001', maxTokens: 512, user: prompt, json: true, purpose: 'report' });
+    const text = reply.text;
 
     try {
-      const jsonMatch = content.text.match(/\{[\s\S]*\}/);
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
       if (!jsonMatch) throw new Error('No JSON');
       return JSON.parse(jsonMatch[0]);
     } catch {
       return {
         title: `${type} Report`,
-        summary: content.text.slice(0, 300),
+        summary: text.slice(0, 300),
         insights: [],
         recommendations: [],
       };
@@ -1289,9 +1252,8 @@ Respond with JSON:
     // 4. AI provider availability
     steps.push({
       step: '4_ai_providers',
-      anthropicKey: !!(this.config.get<string>('ANTHROPIC_API_KEY')),
-      openaiKey: !!this.openaiApiKey,
-      anthropicClientReady: !!this.client,
+      order: this.llm.providers,
+      providers: this.llm.status(),
     });
 
     return { documentId, steps };

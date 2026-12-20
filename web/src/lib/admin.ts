@@ -121,3 +121,25 @@ export function createPromoCodes(input: CreatePromoCodesInput): Promise<PromoCod
 export function disablePromoCode(id: string): Promise<PromoCodeRow> {
   return apiFetch<PromoCodeRow>(`/api/v1/admin/promo-codes/${encodeURIComponent(id)}/disable`, { method: 'POST' });
 }
+
+// ---- AI providers ------------------------------------------------------ //
+
+export interface AiProviderStatus {
+  provider: 'anthropic' | 'mistral' | 'openai';
+  label: string;
+  configured: boolean;
+  primary: boolean;
+  state: 'ok' | 'down' | 'unconfigured';
+  downUntil: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  lastSuccessAt: string | null;
+  calls: number;
+  failures: number;
+  rescues: number;
+}
+
+/** Which AI providers have keys, which is answering, and what failed lately. */
+export function fetchAiProviders(): Promise<{ order: string[]; providers: AiProviderStatus[] }> {
+  return apiFetch('/api/v1/admin/ai/providers');
+}

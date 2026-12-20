@@ -9,6 +9,7 @@ import { OperationsService } from '../operations/operations.service';
 import { PaymentsService } from '../billing/payments.service';
 import { PromoService } from '../billing/promo.service';
 import { CreatePromoCodesDto } from '../billing/dto/promo.dto';
+import { LlmGatewayService } from '../llm/llm-gateway.service';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import type { DevUserPayload } from '../../common/guards/dev-auth.guard';
 
@@ -27,6 +28,7 @@ export class AdminController {
     private readonly operations: OperationsService,
     private readonly payments: PaymentsService,
     private readonly promo: PromoService,
+    private readonly llm: LlmGatewayService,
   ) {}
 
   @Get('weekly')
@@ -57,6 +59,12 @@ export class AdminController {
   @ApiOperation({ summary: 'Run the nightly retention job now (bin purge and folder policies)' })
   runRetention() {
     return this.retention.run();
+  }
+
+  @Get('ai/providers')
+  @ApiOperation({ summary: 'Which AI providers are configured, which is answering, and recent failures' })
+  aiProviders() {
+    return { order: this.llm.providers, providers: this.llm.status() };
   }
 
   @Get('overview')

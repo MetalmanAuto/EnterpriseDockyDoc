@@ -29,6 +29,7 @@ import { AdminModule } from './modules/admin/admin.module';
 import { BillingModule } from './modules/billing/billing.module';
 import { AccountModule } from './modules/account/account.module';
 import { AlertsModule } from './modules/alerts/alerts.module';
+import { LlmModule } from './modules/llm/llm.module';
 import { RetentionModule } from './modules/retention/retention.module';
 import { OperationsModule } from './modules/operations/operations.module';
 
@@ -80,6 +81,7 @@ import { OperationsModule } from './modules/operations/operations.module';
     BillingModule,
     AccountModule,
     AlertsModule,
+    LlmModule,
     RetentionModule,
     OperationsModule,
   ],

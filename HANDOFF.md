@@ -1,4 +1,14 @@
 
+## AI provider fallback (added 20 Dec 2026)
+
+- Every text-model call (assistant, document resolver for the API and MCP, structured field extraction, insights, reports) goes through one gateway, `api/src/modules/llm/llm-gateway.service.ts` (`LlmGatewayService.complete`). It tries the providers in `AI_PROVIDER_ORDER` (default `anthropic,mistral,openai`), skipping any without a key. Anthropic answers first; when it throws (no credit, bad key, 429, 5xx, network) the same request goes to the next provider, with the system text and a JSON schema note carried over and the reply validated against the same zod schema. Anthropic model ids map to a tier: haiku → `mistral-small-latest` / `gpt-4o-mini`, everything else → `mistral-large-latest` / `gpt-4o` (override with `AI_MISTRAL_MODEL`, `AI_OPENAI_MODEL`).
+- A provider that failed is skipped for a cooling-off period (billing or key problems 15 min, outages 2 min, rate limits 1 min), then tried again. When all are cooling off, all are tried anyway. The platform admins get one email per quiet period per provider ("AI: Anthropic failed, Mistral covering", with the provider's own error text and what to do) and one when every provider failed.
+- BYOK workspaces are served by their own Anthropic key alone, no fallback.
+- OCR is separate and unchanged (Azure DI → Mistral OCR → Claude native → GPT-4o vision).
+- Status: `GET /admin/ai/providers` and the "AI providers" card on the platform admin page (which is answering, failures, last error, cooling-off until). `AiService.debugExtract` step 4 shows the same.
+- Tests: `npm test` in `api/` runs `src/**/*.test.ts` on Node's test runner (no jest). `llm-gateway.service.test.ts` covers the chain with stubbed providers.
+- Production has keys for all three; the OpenAI key has returned 401 since October, so it is the third rung only on paper until it is replaced or removed.
+
 ## Storage limits and packs (added 21 Sept 2026)
 
 - Each plan carries `storageBytes` in `plans.ts` (Free 1 GB, Personal 5 GB, Business 25 GB, Team 100 GB, Enterprise unlimited), counted across every workspace the account owns; deleted-but-not-shredded files count. `BillingService.assertStorageQuota` runs on document upload and on new versions and throws a 402 `storage_limit`.
